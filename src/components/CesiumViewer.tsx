@@ -9,6 +9,7 @@ import {
   IonResource,
   OpenStreetMapImageryProvider,
   Terrain,
+  sampleTerrainMostDetailed,
 } from "cesium";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -21,6 +22,21 @@ import {
   Viewer,
 } from "resium";
 import type { NominatimResult } from "../services/nominatim_API";
+import BuildingInfoPanel, { type SelectedBuilding } from "./BuildingInfoPanel.tsx";
+import BuildingSearch from "./BuildingSearch.tsx";
+import {
+  fetchBuildingGeometry,
+  type BuildingGeometry,
+} from "../services/buildingGeometry.ts";
+import { 
+  createBuildingModel,
+  type BuildingModel,
+} from "../services/buildingModel";
+import { 
+  generateRoofSamplePoints,
+  generateWallSamplePoints
+ } from "../services/buildingSampling";
+import BuildingSamplePoints from "./BuildingSamplePoints.tsx";
 import {
   type BoundingBoxBuffer,
   boundingBoxAroundBuilding,
@@ -33,10 +49,13 @@ import {
 } from "../flightPath.ts";
 import BoundingBoxEntity from "./BoundingBoxEntity.tsx";
 import BoundingBoxPanel from "./BoundingBoxPanel.tsx";
-import BuildingInfoPanel, { type SelectedBuilding } from "./BuildingInfoPanel.tsx";
-import BuildingSearch from "./BuildingSearch.tsx";
 import DroneFlightLayer from "./DroneFlightLayer.tsx";
 import FlightPathPanel from "./FlightPathPanel.tsx";
+
+import { 
+  isPointInFOV,
+  isPointOccluded,
+ } from "../services/buildingCoverage.ts";
 
 type CameraPosition = {
   longitude: number;
@@ -65,7 +84,7 @@ function CameraPositionTracker({ onChange }: { onChange: (position: CameraPositi
     };
     viewer.camera.changed.addEventListener(updatePosition);
     updatePosition();
-    return () => viewer.camera.changed.removeEventListener(updatePosition);
+    return () => {viewer.camera.changed.removeEventListener(updatePosition)};
   }, [viewer, onChange]);
   return null;
 }
@@ -88,7 +107,7 @@ function CameraOrientationTracker({
     };
     viewer.camera.changed.addEventListener(updateOrientation);
     updateOrientation();
-    return () => viewer.camera.changed.removeEventListener(updateOrientation);
+    return () => {viewer.camera.changed.removeEventListener(updateOrientation)};
   }, [viewer, onChange]);
   return null;
 }
@@ -128,6 +147,22 @@ function DroneCameraTracker({
   return null;
 }
 
+function calculateDroneOrientation(drone: CameraPosition, target: CameraPosition) {
+  const dx = target.longitude - drone.longitude;
+  const dy = target.latitude - drone.latitude;
+  const dz = target.height - drone.height;
+
+  const heading = Math.atan2(dx, dy);
+  const horizontalDistance = Math.sqrt(dx * dx + dy * dy);
+  const pitch = Math.atan2(dz, horizontalDistance);
+
+  return {
+    heading: CesiumMath.toDegrees(heading),
+    pitch: CesiumMath.toDegrees(pitch),
+    roll: 0,
+  };
+}
+
 export default function CesiumViewer() {
   const viewerRef = useRef<CesiumComponentRef<CesiumViewerInstance>>(null);
   const [selected, setSelected] = useState<SelectedBuilding | null>(null);
@@ -158,6 +193,64 @@ export default function CesiumViewer() {
     pitch: -45,
     roll: 0,
   });
+
+  const [ , setBuildingGeometry] =
+    useState<BuildingGeometry | null>(null);
+  
+  const [buildingModel, setBuildingModel] =
+    useState<BuildingModel | null>(null);
+
+  const [roofSamplePoints, setRoofSamplePoints] =
+    useState<Cartesian3[]>([]);
+
+  const [wallSamplePoints, setWallSamplePoints] =
+    useState<Cartesian3[]>([]);
+
+  const allSamplePoints = useMemo(
+    () => [...roofSamplePoints, ...wallSamplePoints],
+    [roofSamplePoints, wallSamplePoints]
+  );
+
+  const visibleSamplePoints = useMemo(() => {
+    const viewer = viewerRef.current?.cesiumElement;
+
+    const cartographic = Cartographic.fromDegrees(
+      dronePosition.longitude,
+      dronePosition.latitude
+    );
+
+    const groundHeight = viewer?.scene.globe.getHeight(cartographic) ?? 0;
+
+    const droneCartesian = Cartesian3.fromDegrees(
+      dronePosition.longitude,
+      dronePosition.latitude,
+      groundHeight + dronePosition.height
+    );
+
+    return allSamplePoints.filter((point) => {
+      if (!buildingModel) return false;
+      const insideFOV = isPointInFOV(
+        droneCartesian,
+        point,
+        droneOrientation.heading,
+        droneOrientation.pitch
+      );
+
+      const occluded = isPointOccluded(
+        droneCartesian,
+        point,
+        buildingModel
+      );
+
+      return insideFOV && !occluded;
+    });
+  }, [
+    allSamplePoints,
+    dronePosition, 
+    droneOrientation,
+    buildingModel,
+  ]);
+
 
   useEffect(() => {
     const buildingHeight = selected?.height ?? 15;
@@ -197,6 +290,91 @@ export default function CesiumViewer() {
     });
   }, [selected?.elementId, selected?.height, pattern]);
 
+  useEffect(() => {
+    if (!selected) {
+      setBuildingGeometry(null);
+      setBuildingModel(null);
+      setRoofSamplePoints([]);
+      setWallSamplePoints([]);
+      return;
+    }
+    setBuildingGeometry(null);
+    setBuildingModel(null);
+    const buildingHeight = selected.height ?? 0;
+
+    const osmId = Number(selected.elementId);
+
+    if (!Number.isFinite(osmId)) {
+      console.error("Invalid OSM building ID:", selected.elementId);
+      setBuildingGeometry(null);
+      setBuildingModel(null);
+      return;
+    }
+
+    let cancelled = false;
+
+    async function loadGeometry() {
+      try {
+        const geometry = await fetchBuildingGeometry(
+          osmId,
+          buildingHeight,
+        );
+
+        const viewer = viewerRef.current?.cesiumElement;
+
+        if (!viewer) return;
+
+        const terrainPosition = Cartographic.fromDegrees(
+            geometry.footprint[0].longitude,
+            geometry.footprint[0].latitude,
+        );
+
+        const sampledTerrain = await sampleTerrainMostDetailed(
+            viewer.terrainProvider,
+            [terrainPosition],
+        );
+
+        const baseHeight = sampledTerrain[0].height ?? 0;
+
+        geometry.baseHeight = baseHeight;
+        // temp
+        console.log("Building base elevation:", baseHeight);
+        console.log("Building roof elevation:", baseHeight + geometry.height);
+
+        if (!cancelled) {
+          setBuildingGeometry(geometry);
+          console.log("Retrieved building geometry:", geometry);
+
+          const model = createBuildingModel(geometry);
+          setBuildingModel(model);
+          console.log("Generated 3D building model:", model);
+          
+          const roofPoints = generateRoofSamplePoints(geometry, 2);
+          setRoofSamplePoints(roofPoints);
+          console.log("Generated roof sample points:", roofPoints.length);
+          console.log("Roof sample points:", roofPoints);
+
+          const wallPoints = generateWallSamplePoints(geometry, 2);
+          setWallSamplePoints(wallPoints);
+          console.log("Generated wall sample points:", wallPoints.length);
+          console.log("Wall sample points:", wallPoints);
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setBuildingGeometry(null);
+          setBuildingModel(null);
+          console.error("Failed to retrieve building geometry:", error);
+        }
+      }
+    }
+
+    void loadGeometry();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selected]);
+
   const handleClick = useCallback(
     (movement: CesiumMovementEvent, pickedTarget: RootEventTarget) => {
       const scene = viewerRef.current?.cesiumElement?.scene;
@@ -224,7 +402,7 @@ export default function CesiumViewer() {
         longitude = CesiumMath.toDegrees(cartographic.longitude);
       }
 
-      setSelected({
+      const building = {
         elementId: target.getProperty("elementId"),
         name: target.getProperty("name"),
         latitude,
@@ -241,6 +419,8 @@ export default function CesiumViewer() {
           height: building.height ?? 0,
         }),
       );
+
+      setProgress(0);
     },
     [dronePosition],
   );
@@ -264,6 +444,30 @@ export default function CesiumViewer() {
   }, []);
 
   // Styling by id (rather than setting feature.color) keeps the highlight when tiles reload.
+  const boundingBoxResult = useMemo(
+    () => (selected ? boundingBoxAroundBuilding(selected, buffer) : null),
+    [selected, buffer],
+  );
+  const boundingBox = boundingBoxResult?.box ?? null;
+
+  const waypoints = useMemo(() => {
+    if (!selected || !boundingBox) return [];
+    return generateFlightPath(pattern, selected, boundingBox, { turns });
+  }, [selected, boundingBox, pattern, turns]);
+
+  const handleDroneTelemetry = useCallback((wp: Waypoint) => {
+    setDronePosition({
+      longitude: wp.longitude,
+      latitude: wp.latitude,
+      height: wp.altitude,
+    });
+    setDroneOrientation({
+      heading: wp.heading,
+      pitch: wp.pitch,
+      roll: 0,
+    });
+  }, []);
+
   const selectedId = selected?.elementId;
   const tilesetStyle = useMemo(
     () =>
@@ -299,6 +503,10 @@ export default function CesiumViewer() {
         <CameraOrientationTracker onChange={setCameraOrientation} />
 
         <Cesium3DTileset url={osmBuildingsUrl} style={tilesetStyle} />
+        <BuildingSamplePoints
+                allPositions={allSamplePoints}
+                visiblePositions={visibleSamplePoints}
+        />
         {boundingBox && <BoundingBoxEntity box={boundingBox} />}
 
         {selected && waypoints.length > 0 && (
