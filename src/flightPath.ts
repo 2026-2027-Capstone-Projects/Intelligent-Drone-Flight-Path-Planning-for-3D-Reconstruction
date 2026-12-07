@@ -1,10 +1,5 @@
-import {
-  Math as CesiumMath,
-} from "cesium";
-import {
-  type BoundingBox,
-  FALLBACK_BUILDING_HEIGHT_M,
-} from "./boundingBox.ts";
+import { Math as CesiumMath } from "cesium";
+import { type BoundingBox, FALLBACK_BUILDING_HEIGHT_M } from "./boundingBox.ts";
 
 export type FlightPatternType =
   | "helix"
@@ -21,6 +16,23 @@ export type Waypoint = {
   altitude: number; // meters AGL
   heading: number; // degrees (pointing at building)
   pitch: number; // degrees (pointing at building center)
+};
+
+export type ObstacleBuilding = {
+  elementId: number;
+  name?: string;
+  longitude: number; // degrees
+  latitude: number; // degrees
+  height?: number; // meters
+  radiusMeters?: number; // estimated horizontal radius in meters
+};
+
+export type FlightPathOptions = {
+  turns?: number;
+  pointsPerTurn?: number;
+  obstacles?: ObstacleBuilding[];
+  clearanceMeters?: number;
+  allowClimbAvoidance?: boolean;
 };
 
 export type FlightPatternMeta = {
@@ -62,12 +74,18 @@ export const FLIGHT_PATTERNS: FlightPatternMeta[] = [
   },
 ];
 
+type RawPoint = {
+  longitude: number;
+  latitude: number;
+  altitude: number;
+};
+
 function clampToBox(
   lon: number,
   lat: number,
   alt: number,
   box: BoundingBox,
-): { longitude: number; latitude: number; altitude: number } {
+): RawPoint {
   const eps = 1e-6;
   return {
     longitude: Math.min(box.east - eps, Math.max(box.west + eps, lon)),
@@ -76,50 +94,159 @@ function clampToBox(
   };
 }
 
+function getObstacleRadiusMeters(obs: ObstacleBuilding): number {
+  if (obs.radiusMeters !== undefined && Number.isFinite(obs.radiusMeters)) {
+    return Math.max(8, obs.radiusMeters);
+  }
+  const h = obs.height ?? FALLBACK_BUILDING_HEIGHT_M;
+  return Math.max(12, Math.min(40, h * 0.65));
+}
+
+function toLocalMeters(
+  pt: { longitude: number; latitude: number },
+  origin: { longitude: number; latitude: number },
+): { east: number; north: number } {
+  const latRad = CesiumMath.toRadians(origin.latitude);
+  const cosLat = Math.max(1e-6, Math.cos(latRad));
+  return {
+    east: (pt.longitude - origin.longitude) * 111_320 * cosLat,
+    north: (pt.latitude - origin.latitude) * 110_540,
+  };
+}
+
+function fromLocalMeters(
+  east: number,
+  north: number,
+  origin: { longitude: number; latitude: number },
+): { longitude: number; latitude: number } {
+  const latRad = CesiumMath.toRadians(origin.latitude);
+  const cosLat = Math.max(1e-6, Math.cos(latRad));
+  return {
+    longitude: origin.longitude + east / (111_320 * cosLat),
+    latitude: origin.latitude + north / 110_540,
+  };
+}
+
 function avoidBuildingObstacle(
-  wp: { longitude: number; latitude: number; altitude: number },
+  wp: RawPoint,
   building: { longitude: number; latitude: number },
   minRadiusMeters: number,
-): { longitude: number; latitude: number; altitude: number } {
-  const latRad = CesiumMath.toRadians(building.latitude);
-  const cosLat = Math.cos(latRad);
-  if (Math.abs(cosLat) < 1e-6) return wp;
+): RawPoint {
+  const { east, north } = toLocalMeters(wp, building);
+  const dist = Math.hypot(east, north);
 
-  const dx = (wp.longitude - building.longitude) * 111_320 * cosLat;
-  const dy = (wp.latitude - building.latitude) * 110_540;
-  const dist = Math.hypot(dx, dy);
-
-  if (dist < minRadiusMeters && dist > 0) {
-    const scale = minRadiusMeters / dist;
-    const newLon = building.longitude + (dx * scale) / (111_320 * cosLat);
-    const newLat = building.latitude + (dy * scale) / 110_540;
-    return { longitude: newLon, latitude: newLat, altitude: wp.altitude };
+  if (dist < minRadiusMeters) {
+    if (dist > 1e-4) {
+      const scale = minRadiusMeters / dist;
+      const moved = fromLocalMeters(east * scale, north * scale, building);
+      return { ...moved, altitude: wp.altitude };
+    }
+    const moved = fromLocalMeters(minRadiusMeters, 0, building);
+    return { ...moved, altitude: wp.altitude };
   }
 
   return wp;
 }
 
-/** Computes accurate heading and pitch so the drone camera is always aimed at the target building */
+function avoidSurroundingObstacles(
+  wp: RawPoint,
+  obstacles: ObstacleBuilding[],
+  box: BoundingBox,
+  clearanceMeters: number,
+  allowClimbAvoidance: boolean,
+): RawPoint {
+  let current = { ...wp };
+
+  // Multiple passes help resolve overlapping safety envelopes between nearby buildings
+  for (let pass = 0; pass < 3; pass++) {
+    for (const obs of obstacles) {
+      const obsHeight = obs.height ?? FALLBACK_BUILDING_HEIGHT_M;
+      const safeRadius = getObstacleRadiusMeters(obs) + clearanceMeters;
+      const safeCeiling = obsHeight + clearanceMeters;
+
+      const { east, north } = toLocalMeters(current, obs);
+      const dist = Math.hypot(east, north);
+
+      if (dist >= safeRadius) continue;
+
+      // Climb over the obstacle when permitted and within box ceiling
+      if (
+        allowClimbAvoidance &&
+        current.altitude < safeCeiling &&
+        safeCeiling <= box.maxAltitude
+      ) {
+        current = { ...current, altitude: safeCeiling };
+        continue;
+      }
+
+      // Otherwise push laterally outside the obstacle's safe radius
+      if (dist > 1e-4) {
+        const scale = safeRadius / dist;
+        const moved = fromLocalMeters(east * scale, north * scale, obs);
+        current = { ...current, ...moved };
+      } else {
+        const moved = fromLocalMeters(safeRadius, 0, obs);
+        current = { ...current, ...moved };
+      }
+    }
+  }
+
+  return current;
+}
+
+function routeSegmentAroundObstacles(
+  start: RawPoint,
+  end: RawPoint,
+  obstacles: ObstacleBuilding[],
+  box: BoundingBox,
+  clearanceMeters: number,
+  allowClimbAvoidance: boolean,
+): RawPoint[] {
+  const startLocal = toLocalMeters(start, start);
+  const endLocal = toLocalMeters(end, start);
+  const horizDist = Math.hypot(endLocal.east - startLocal.east, endLocal.north - startLocal.north);
+  const vertDist = Math.abs(end.altitude - start.altitude);
+  const totalDist = Math.hypot(horizDist, vertDist);
+
+  const stepMeters = 6;
+  const steps = Math.max(1, Math.ceil(totalDist / stepMeters));
+  const routed: RawPoint[] = [];
+
+  for (let s = 1; s <= steps; s++) {
+    const t = s / steps;
+    const sample: RawPoint = {
+      longitude: start.longitude + (end.longitude - start.longitude) * t,
+      latitude: start.latitude + (end.latitude - start.latitude) * t,
+      altitude: start.altitude + (end.altitude - start.altitude) * t,
+    };
+
+    const avoided = avoidSurroundingObstacles(
+      sample,
+      obstacles,
+      box,
+      clearanceMeters,
+      allowClimbAvoidance,
+    );
+    routed.push(avoided);
+  }
+
+  return routed;
+}
+
 function computeGimbalAngles(
-  wp: { longitude: number; latitude: number; altitude: number },
-  target: { longitude: number; latitude: number; altitude: number },
+  wp: RawPoint,
+  target: RawPoint,
 ): { heading: number; pitch: number } {
-  const latRad = CesiumMath.toRadians(target.latitude);
-  const cosLat = Math.cos(latRad);
-  const dx = (target.longitude - wp.longitude) * 111_320 * cosLat;
-  const dy = (target.latitude - wp.latitude) * 110_540;
+  const { east: dx, north: dy } = toLocalMeters(target, wp);
   const dz = target.altitude - wp.altitude;
 
-  // Heading from North (clockwise)
   const heading = CesiumMath.toDegrees(Math.atan2(dx, dy));
-  
-  // Pitch angle relative to horizontal plane
   const horizontalDist = Math.hypot(dx, dy);
-  const pitch = CesiumMath.toDegrees(Math.atan2(dz, horizontalDist));
+  const pitch = CesiumMath.toDegrees(Math.atan2(dz, Math.max(1e-3, horizontalDist)));
 
-  return { 
-    heading: (heading + 360) % 360, 
-    pitch: Math.max(-85, Math.min(85, pitch)) // Clamp pitch to safe gimbal bounds
+  return {
+    heading: (heading + 360) % 360,
+    pitch: Math.max(-85, Math.min(85, pitch)),
   };
 }
 
@@ -127,14 +254,17 @@ export function generateFlightPath(
   pattern: FlightPatternType,
   building: { longitude: number; latitude: number; height?: number },
   box: BoundingBox,
-  options: { turns?: number; pointsPerTurn?: number } = {},
+  options: FlightPathOptions = {},
 ): Waypoint[] {
   const bHeight = building.height ?? FALLBACK_BUILDING_HEIGHT_M;
   const turns = options.turns ?? 3;
   const pointsPerTurn = options.pointsPerTurn ?? 16;
+  const obstacles = options.obstacles ?? [];
+  const clearanceMeters = options.clearanceMeters ?? 8;
+  const allowClimbAvoidance = options.allowClimbAvoidance ?? true;
 
   const latRad = CesiumMath.toRadians(building.latitude);
-  const cosLat = Math.cos(latRad);
+  const cosLat = Math.max(1e-6, Math.cos(latRad));
   const halfWidthM = ((box.east - box.west) / 2) * 111_320 * cosLat;
   const halfDepthM = ((box.north - box.south) / 2) * 110_540;
 
@@ -144,15 +274,14 @@ export function generateFlightPath(
 
   const minAlt = Math.max(box.minAltitude + 3, 5);
   const maxAlt = Math.max(minAlt + 5, box.maxAltitude - 2);
-  
-  // Target point is set to the middle height of the building
-  const targetPoint = {
+
+  const targetPoint: RawPoint = {
     longitude: building.longitude,
     latitude: building.latitude,
     altitude: Math.min(bHeight * 0.5, maxAlt * 0.8),
   };
 
-  const rawPoints: { longitude: number; latitude: number; altitude: number }[] = [];
+  const rawPoints: RawPoint[] = [];
 
   switch (pattern) {
     case "helix": {
@@ -163,10 +292,9 @@ export function generateFlightPath(
         const east = Math.cos(angle) * operationalRadius;
         const north = Math.sin(angle) * operationalRadius;
         const alt = minAlt + t * (maxAlt - minAlt);
-        
-        const lon = building.longitude + east / (111_320 * cosLat);
-        const lat = building.latitude + north / 110_540;
-        rawPoints.push({ longitude: lon, latitude: lat, altitude: alt });
+
+        const pos = fromLocalMeters(east, north, building);
+        rawPoints.push({ ...pos, altitude: alt });
       }
       break;
     }
@@ -186,9 +314,8 @@ export function generateFlightPath(
           const az = (p / pointsPerTurn) * Math.PI * 2;
           const east = Math.cos(az) * ringRadius;
           const north = Math.sin(az) * ringRadius;
-          const lon = building.longitude + east / (111_320 * cosLat);
-          const lat = building.latitude + north / 110_540;
-          rawPoints.push({ longitude: lon, latitude: lat, altitude: alt });
+          const pos = fromLocalMeters(east, north, building);
+          rawPoints.push({ ...pos, altitude: alt });
         }
       }
       break;
@@ -222,9 +349,8 @@ export function generateFlightPath(
         const angle = (i / steps) * Math.PI * 2;
         const east = Math.cos(angle) * operationalRadius;
         const north = Math.sin(angle) * operationalRadius;
-        const lon = building.longitude + east / (111_320 * cosLat);
-        const lat = building.latitude + north / 110_540;
-        rawPoints.push({ longitude: lon, latitude: lat, altitude: orbitAlt });
+        const pos = fromLocalMeters(east, north, building);
+        rawPoints.push({ ...pos, altitude: orbitAlt });
       }
       break;
     }
@@ -241,17 +367,10 @@ export function generateFlightPath(
         const northStart = i % 2 === 0 ? -spanN : spanN;
         const northEnd = i % 2 === 0 ? spanN : -spanN;
 
-        const lonStart = building.longitude + east / (111_320 * cosLat);
-        rawPoints.push({
-          longitude: lonStart,
-          latitude: building.latitude + northStart / 110_540,
-          altitude: gridAlt,
-        });
-        rawPoints.push({
-          longitude: lonStart,
-          latitude: building.latitude + northEnd / 110_540,
-          altitude: gridAlt,
-        });
+        const startPos = fromLocalMeters(east, northStart, building);
+        const endPos = fromLocalMeters(east, northEnd, building);
+        rawPoints.push({ ...startPos, altitude: gridAlt });
+        rawPoints.push({ ...endPos, altitude: gridAlt });
       }
       break;
     }
@@ -272,10 +391,9 @@ export function generateFlightPath(
           const north = n1 + (n2 - n1) * frac;
           const goingUp = c % 2 === 0;
 
-          const lon = building.longitude + east / (111_320 * cosLat);
-          const lat = building.latitude + north / 110_540;
-          rawPoints.push({ longitude: lon, latitude: lat, altitude: goingUp ? minAlt : maxAlt });
-          rawPoints.push({ longitude: lon, latitude: lat, altitude: goingUp ? maxAlt : minAlt });
+          const pos = fromLocalMeters(east, north, building);
+          rawPoints.push({ ...pos, altitude: goingUp ? minAlt : maxAlt });
+          rawPoints.push({ ...pos, altitude: goingUp ? maxAlt : minAlt });
         }
       }
       break;
@@ -284,34 +402,95 @@ export function generateFlightPath(
 
   if (rawPoints.length === 0) return [];
 
-  const clearedPoints = rawPoints.map((pt) =>
-    avoidBuildingObstacle(pt, building, exclusionRadius),
+  // 1. Keep clear of the primary target building and clamp to operating box
+  const primaryCleared = rawPoints.map((pt) => {
+    const awayFromTarget = avoidBuildingObstacle(pt, building, exclusionRadius);
+    return clampToBox(awayFromTarget.longitude, awayFromTarget.latitude, awayFromTarget.altitude, box);
+  });
+
+  // 2. Route along segments so surrounding buildings are avoided smoothly
+  const obstacleRouted: RawPoint[] = [
+    avoidSurroundingObstacles(
+      primaryCleared[0],
+      obstacles,
+      box,
+      clearanceMeters,
+      allowClimbAvoidance,
+    ),
+  ];
+
+  for (let i = 1; i < primaryCleared.length; i++) {
+    const segmentPoints = routeSegmentAroundObstacles(
+      primaryCleared[i - 1],
+      primaryCleared[i],
+      obstacles,
+      box,
+      clearanceMeters,
+      allowClimbAvoidance,
+    );
+    obstacleRouted.push(...segmentPoints);
+  }
+
+  // 3. Add takeoff and landing points at box.minAltitude
+  const firstPt = obstacleRouted[0];
+  const lastPt = obstacleRouted[obstacleRouted.length - 1];
+
+  const takeoffPoint = avoidSurroundingObstacles(
+    {
+      longitude: firstPt.longitude,
+      latitude: firstPt.latitude,
+      altitude: box.minAltitude,
+    },
+    obstacles,
+    box,
+    clearanceMeters,
+    false,
   );
 
-  const firstPt = clearedPoints[0];
-  const takeoffPoint = {
-    longitude: firstPt.longitude,
-    latitude: firstPt.latitude,
-    altitude: box.minAltitude,
-  };
+  const landingPoint = avoidSurroundingObstacles(
+    {
+      longitude: lastPt.longitude,
+      latitude: lastPt.latitude,
+      altitude: box.minAltitude,
+    },
+    obstacles,
+    box,
+    clearanceMeters,
+    false,
+  );
 
-  const lastPt = clearedPoints[clearedPoints.length - 1];
-  const landingPoint = {
-    longitude: lastPt.longitude,
-    latitude: lastPt.latitude,
-    altitude: box.minAltitude,
-  };
+  const fullMission = [
+    { ...takeoffPoint, altitude: box.minAltitude },
+    ...obstacleRouted,
+    { ...landingPoint, altitude: box.minAltitude },
+  ];
 
-  const fullMission = [takeoffPoint, ...clearedPoints, landingPoint];
-
+  // 4. Clamp bounds first, then re-apply obstacle avoidance on airborne points
+  // so clamping does not pull waypoints back into an obstacle's clearance envelope
   return fullMission.map((pt, index) => {
     const clamped = clampToBox(pt.longitude, pt.latitude, pt.altitude, box);
-    const { heading, pitch } = computeGimbalAngles(clamped, targetPoint);
+    const isGroundEndpoint = index === 0 || index === fullMission.length - 1;
+    const postClampAvoided = isGroundEndpoint
+      ? { ...clamped, altitude: box.minAltitude }
+      : avoidSurroundingObstacles(
+          clamped,
+          obstacles,
+          box,
+          clearanceMeters,
+          allowClimbAvoidance,
+        );
+    const finalPt: RawPoint = {
+      longitude: postClampAvoided.longitude,
+      latitude: postClampAvoided.latitude,
+      altitude: Math.min(box.maxAltitude, Math.max(box.minAltitude, postClampAvoided.altitude)),
+    };
+    const { heading, pitch } = computeGimbalAngles(finalPt, targetPoint);
     return {
       index,
-      ...clamped,
+      ...finalPt,
       heading,
       pitch,
     };
   });
 }
+

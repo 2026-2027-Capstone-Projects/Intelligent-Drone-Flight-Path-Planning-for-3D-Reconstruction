@@ -28,6 +28,7 @@ import {
 import {
   type FlightPatternType,
   generateFlightPath,
+  type ObstacleBuilding,
   type Waypoint,
 } from "../flightPath.ts";
 import BoundingBoxEntity from "./BoundingBoxEntity.tsx";
@@ -126,9 +127,82 @@ function DroneCameraTracker({
   return null;
 }
 
+function collectSurroundingBuildings(
+  tileset: unknown,
+  center: SelectedBuilding,
+  radiusMeters = 180,
+): ObstacleBuilding[] {
+  const root = (tileset as { _root?: unknown } | null)?._root;
+  if (!root) return [];
+
+  const obstacles: ObstacleBuilding[] = [];
+  const seen = new Set<number>([center.elementId]);
+  const stack: unknown[] = [root];
+
+  const latRad = CesiumMath.toRadians(center.latitude);
+  const cosLat = Math.max(1e-6, Math.cos(latRad));
+
+  while (stack.length > 0) {
+    const tile = stack.pop() as {
+      content?: {
+        featuresLength?: number;
+        getFeature?: (index: number) => Cesium3DTileFeature | undefined;
+      };
+      children?: unknown[];
+    } | null;
+    if (!tile) continue;
+
+    const content = tile.content;
+    const featureCount = content?.featuresLength ?? 0;
+    if (content?.getFeature) {
+      for (let i = 0; i < featureCount; i++) {
+        const feature = content.getFeature(i);
+        if (!(feature instanceof Cesium3DTileFeature)) continue;
+
+        const rawId = feature.getProperty("elementId");
+        const elementId = typeof rawId === "number" ? rawId : Number(rawId);
+        if (!Number.isFinite(elementId) || seen.has(elementId)) continue;
+
+        const lat = feature.getProperty("cesium#latitude");
+        const lon = feature.getProperty("cesium#longitude");
+        if (typeof lat !== "number" || typeof lon !== "number") continue;
+
+        const dx = (lon - center.longitude) * 111_320 * cosLat;
+        const dy = (lat - center.latitude) * 110_540;
+        const dist = Math.hypot(dx, dy);
+
+        if (dist <= radiusMeters) {
+          seen.add(elementId);
+          const height = feature.getProperty("cesium#estimatedHeight");
+          const name = feature.getProperty("name");
+          obstacles.push({
+            elementId,
+            name: typeof name === "string" ? name : undefined,
+            latitude: lat,
+            longitude: lon,
+            height: typeof height === "number" && Number.isFinite(height) ? height : undefined,
+          });
+        }
+      }
+    }
+
+    if (Array.isArray(tile.children)) {
+      for (const child of tile.children) {
+        stack.push(child);
+      }
+    }
+  }
+
+  return obstacles;
+}
+
 export default function CesiumViewer() {
   const viewerRef = useRef<CesiumComponentRef<CesiumViewerInstance>>(null);
+  const tilesetRef = useRef<CesiumComponentRef<unknown>>(null);
+
   const [selected, setSelected] = useState<SelectedBuilding | null>(null);
+  const [surroundingBuildings, setSurroundingBuildings] = useState<ObstacleBuilding[]>([]);
+  const [customObstacles, setCustomObstacles] = useState<ObstacleBuilding[]>([]);
   const [buffer, setBuffer] = useState<BoundingBoxBuffer>(DEFAULT_BUFFER);
 
   const [cameraPosition, setCameraPosition] = useState<CameraPosition | null>(null);
@@ -195,6 +269,25 @@ export default function CesiumViewer() {
     });
   }, [selected?.elementId, selected?.height, pattern]);
 
+  useEffect(() => {
+    if (!selected) {
+      setSurroundingBuildings([]);
+      setCustomObstacles([]);
+      return;
+    }
+
+    const refreshNearby = () => {
+      const tileset = tilesetRef.current?.cesiumElement;
+      if (!tileset) return;
+      const nearby = collectSurroundingBuildings(tileset, selected, 180);
+      setSurroundingBuildings(nearby);
+    };
+
+    refreshNearby();
+    const timer = window.setTimeout(refreshNearby, 800);
+    return () => window.clearTimeout(timer);
+  }, [selected]);
+
   const handleClick = useCallback(
     (movement: CesiumMovementEvent, pickedTarget: RootEventTarget) => {
       const scene = viewerRef.current?.cesiumElement?.scene;
@@ -208,7 +301,9 @@ export default function CesiumViewer() {
                 (picked): picked is Cesium3DTileFeature => picked instanceof Cesium3DTileFeature,
               );
       if (!(target instanceof Cesium3DTileFeature)) {
-        setSelected(null);
+        if (!movement.shiftKey) {
+          setSelected(null);
+        }
         return;
       }
 
@@ -222,17 +317,64 @@ export default function CesiumViewer() {
         longitude = CesiumMath.toDegrees(cartographic.longitude);
       }
 
+      const rawId = target.getProperty("elementId");
+      const elementId = typeof rawId === "number" ? rawId : Number(rawId);
+      const rawHeight = target.getProperty("cesium#estimatedHeight");
+      const height =
+        typeof rawHeight === "number" && Number.isFinite(rawHeight) ? rawHeight : undefined;
+      const rawName = target.getProperty("name");
+      const name = typeof rawName === "string" ? rawName : undefined;
+
+      // Shift+Click toggles a building in/out of extra manual obstacle buildings
+      if (movement.shiftKey && selected && elementId !== selected.elementId) {
+        setCustomObstacles((prev) => {
+          const exists = prev.some((item) => item.elementId === elementId);
+          if (exists) {
+            return prev.filter((item) => item.elementId !== elementId);
+          }
+          return [
+            ...prev,
+            {
+              elementId,
+              name,
+              latitude,
+              longitude,
+              height,
+              radiusMeters: 22,
+            },
+          ];
+        });
+        return;
+      }
+
       setSelected({
-        elementId: target.getProperty("elementId"),
-        name: target.getProperty("name"),
+        elementId,
+        name,
         latitude,
         longitude,
-        height: target.getProperty("cesium#estimatedHeight"),
+        height,
       });
+      setCustomObstacles([]);
       setProgress(0);
     },
-    [],
+    [selected],
   );
+
+  const activeObstacles = useMemo(() => {
+    if (!selected) return [];
+    const byId = new Map<number, ObstacleBuilding>();
+    for (const obs of surroundingBuildings) {
+      if (obs.elementId !== selected.elementId) {
+        byId.set(obs.elementId, obs);
+      }
+    }
+    for (const custom of customObstacles) {
+      if (custom.elementId !== selected.elementId) {
+        byId.set(custom.elementId, { ...byId.get(custom.elementId), ...custom });
+      }
+    }
+    return Array.from(byId.values());
+  }, [selected, surroundingBuildings, customObstacles]);
 
   const boundingBoxResult = useMemo(
     () => (selected ? boundingBoxAroundBuilding(selected, buffer) : null),
@@ -242,8 +384,13 @@ export default function CesiumViewer() {
 
   const waypoints = useMemo(() => {
     if (!selected || !boundingBox) return [];
-    return generateFlightPath(pattern, selected, boundingBox, { turns });
-  }, [selected, boundingBox, pattern, turns]);
+    return generateFlightPath(pattern, selected, boundingBox, {
+      turns,
+      obstacles: activeObstacles,
+      clearanceMeters: 8,
+      allowClimbAvoidance: true,
+    });
+  }, [selected, boundingBox, pattern, turns, activeObstacles]);
 
   const handleDroneTelemetry = useCallback((wp: Waypoint) => {
     setDronePosition({
@@ -259,20 +406,29 @@ export default function CesiumViewer() {
   }, []);
 
   const selectedId = selected?.elementId;
-  const tilesetStyle = useMemo(
-    () =>
-      selectedId === undefined
-        ? undefined
-        : new Cesium3DTileStyle({
-            color: {
-              conditions: [
-                [`\${elementId} === ${selectedId}`, "color('yellow')"],
-                ["true", "color('white')"],
-              ],
-            },
-          }),
-    [selectedId],
+  const obstacleIds = useMemo(
+    () => activeObstacles.map((o) => o.elementId).filter((id) => Number.isFinite(id)),
+    [activeObstacles],
   );
+
+  const tilesetStyle = useMemo(() => {
+    if (selectedId === undefined) return undefined;
+
+    const conditions: [string, string][] = [
+      [`\${elementId} === ${selectedId}`, "color('yellow')"],
+    ];
+
+    if (obstacleIds.length > 0) {
+      const obstacleExpr = obstacleIds.map((id) => `\${elementId} === ${id}`).join(" || ");
+      conditions.push([obstacleExpr, "color('orange', 0.9)"]);
+    }
+
+    conditions.push(["true", "color('white')"]);
+
+    return new Cesium3DTileStyle({
+      color: { conditions },
+    });
+  }, [selectedId, obstacleIds]);
 
   return (
     <>
@@ -292,7 +448,7 @@ export default function CesiumViewer() {
         <CameraPositionTracker onChange={setCameraPosition} />
         <CameraOrientationTracker onChange={setCameraOrientation} />
 
-        <Cesium3DTileset url={osmBuildingsUrl} style={tilesetStyle} />
+        <Cesium3DTileset ref={tilesetRef} url={osmBuildingsUrl} style={tilesetStyle} />
         {boundingBox && <BoundingBoxEntity box={boundingBox} />}
 
         {selected && waypoints.length > 0 && (
@@ -355,10 +511,20 @@ export default function CesiumViewer() {
           <div>Heading: {droneOrientation.heading.toFixed(3)}°</div>
           <div>Pitch: {droneOrientation.pitch.toFixed(3)}°</div>
           <div>Roll: {droneOrientation.roll.toFixed(3)}°</div>
+          <br />
+          <strong>Obstacle Avoidance</strong>
+          <div>Nearby Buildings: {activeObstacles.length}</div>
+          <div style={{ fontSize: "11px", opacity: 0.8 }}>Shift+Click building to toggle</div>
         </div>
       )}
 
-      {selected && <BuildingInfoPanel building={selected} onClose={() => setSelected(null)} />}
+      {selected && (
+        <BuildingInfoPanel
+          building={selected}
+          nearbyObstacleCount={activeObstacles.length}
+          onClose={() => setSelected(null)}
+        />
+      )}
 
       {/* Bottom-Left Corner: Operating Volume Panel */}
       {selected && (

@@ -8,10 +8,15 @@ export type SelectedBuilding = {
 
 type Props = {
   building: SelectedBuilding;
+  nearbyObstacleCount?: number;
   onClose: () => void;
 };
 
-export default function BuildingInfoPanel({ building, onClose }: Props) {
+export default function BuildingInfoPanel({
+  building,
+  nearbyObstacleCount = 0,
+  onClose,
+}: Props) {
   return (
     <div className="absolute top-4 left-4 z-10 w-64 rounded-lg bg-white/90 p-4 text-sm text-gray-900 shadow-lg">
       <div className="mb-2 flex items-start justify-between gap-2">
@@ -38,6 +43,8 @@ export default function BuildingInfoPanel({ building, onClose }: Props) {
             <dd>{building.height.toFixed(1)} m</dd>
           </>
         )}
+        <dt className="text-gray-500">Obstacles</dt>
+        <dd>{nearbyObstacleCount} avoided</dd>
       </dl>
     </div>
   );
