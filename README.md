@@ -14,7 +14,7 @@ The frontend currently provides:
 - Building selection, with a highlight and an information panel.
 - A line from a fixed drone position to the selected building, with the drone orientation calculated to face it.
 - A readout of the viewer camera and drone camera position and orientation.
-- Flight zones (green) and no-flight zones (red) drawn on the terrain by dragging from corner to corner, lined up with the camera view, then fine-tuned in meters with rotation and min/max altitudes, plus a containment check for planned waypoints. See [System design](docs/architecture/design.md#operating-bounding-box).
+- Flight zones (green) and no-flight zones (red) drawn on the terrain in a top-down view by dragging from corner to corner, then fine-tuned in meters with rotation and min/max altitudes, plus a containment check for planned waypoints. See [System design](docs/architecture/design.md#operating-bounding-box).
 - A workable-area containment check (flight zones minus no-flight zones) and the total workable ground area in m². See [System design](docs/architecture/design.md#flight-zones-and-no-flight-zones).
 
 Flight path generation and the planned backend are not built yet.
