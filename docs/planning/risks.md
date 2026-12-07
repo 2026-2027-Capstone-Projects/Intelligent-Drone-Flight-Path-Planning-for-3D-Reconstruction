@@ -1,23 +1,24 @@
 # Project Risk Register & External Prerequisites
+
 **Project:** Intelligent Drone Flight Path Planning for 3D Reconstruction  
-**Last Updated:** Fall 2026 – Repo Checkpoint 2  
+**Last Updated:** Fall 2026 – Repo Checkpoint 2
 
 ## Risk Register
 
-| ID | Category | Description | Rank | Owner | Status / Mitigation Strategy |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **R1** | Technical | Vite dependency optimizer fails on Cesium background Web Workers (`createVerticesFromHeightmap.js`), causing rendering halts. | High | Frontend Lead | **Mitigated:** Configured `vite-plugin-cesium` in `vite.config.ts` and documented clearing `.vite` cache during clean builds. |
-| **R2** | Technical | Coordinate conversion drift between WGS84 ellipsoid coordinates and local ENU frames leads to inaccurate camera gimbal vectors. | Medium | Backend Lead | **Active / Monitored:** Enforced unit tests in `pytest` asserting transformation accuracy within <= 0.01 meters on every CI pull request. |
-| **R3** | Infrastructure | Campus firewall or OSU FLIP port restrictions block remote access to both the Vite frontend (`5173`) and FastAPI backend (`8000`) during live demos. | Medium | DevOps Lead | **Mitigated:** Configured Vite with `--host` on unprivileged high ports and documented multi-port SSH tunneling (`-L 5173:localhost:5173 -L 8000:localhost:8000`). |
-| **R4** | Technical | Cross-Origin Resource Sharing (CORS) blocks or proxy latency between the React frontend and FastAPI trajectory endpoint degrade response times past the 500 ms NFR target. | Medium | Integration Lead | **New (Checkpoint 2):** Configured FastAPI `CORSMiddleware` for local/FLIP origins and added payload timing assertions in integration tests. |
-| **R5** | Business / Scope | Feature creep into live drone telemetry (MAVLink/PX4) delays completion of core 3D photogrammetry path optimization and visual overlays. | Medium | Project Lead | **Active:** Formally deferred live hardware telemetry out of v0 scope in `docs/design.md` to prioritize pre-flight planning accuracy. |
-| **R6** | Team / Process | Uneven PR review turnaround or last-minute merges before checkpoint deadlines bottleneck main branch integration. | Low | Documentation / CI Lead | **Active:** Enforced 48-hour PR review turnaround in `CONTRIBUTING.md` and automated CI test gates to catch regressions early. |
-| **R7** | External | Cesium ion access token rate limits hit during concurrent multi-user testing or grading evaluations. | Low | Integration Lead | **Active:** Configured fallback to default open imagery providers if token quota limits are reached. |
+| ID     | Category         | Description                                                                                                                                                                | Rank   | Owner                   | Status / Mitigation Strategy                                                                                                                                       |
+| :----- | :--------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----- | :---------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **R1** | Technical        | Vite dependency optimizer fails on Cesium background Web Workers (`createVerticesFromHeightmap.js`), causing rendering halts.                                              | High   | Frontend Lead           | **Mitigated:** Configured `vite-plugin-cesium` in `vite.config.ts` and documented clearing `.vite` cache during clean builds.                                      |
+| **R2** | Technical        | Coordinate conversion drift between WGS84 ellipsoid coordinates and local ENU frames leads to inaccurate camera gimbal vectors.                                            | Medium | Backend Lead            | **Active / Monitored:** Enforced unit tests in `pytest` asserting transformation accuracy within <= 0.01 meters on every CI pull request.                          |
+| **R3** | Infrastructure   | Campus firewall or OSU FLIP port restrictions block remote access to both the Vite frontend (`5173`) and FastAPI backend (`8000`) during live demos.                       | Medium | DevOps Lead             | **Mitigated:** Configured Vite with `--host` on unprivileged high ports and documented multi-port SSH tunneling (`-L 5173:localhost:5173 -L 8000:localhost:8000`). |
+| **R4** | Technical        | Cross-Origin Resource Sharing (CORS) blocks or proxy latency between the React frontend and FastAPI trajectory endpoint degrade response times past the 500 ms NFR target. | Medium | Integration Lead        | **New (Checkpoint 2):** Configured FastAPI `CORSMiddleware` for local/FLIP origins and added payload timing assertions in integration tests.                       |
+| **R5** | Business / Scope | Feature creep into live drone telemetry (MAVLink/PX4) delays completion of core 3D photogrammetry path optimization and visual overlays.                                   | Medium | Project Lead            | **Active:** Formally deferred live hardware telemetry out of v0 scope in `docs/design.md` to prioritize pre-flight planning accuracy.                              |
+| **R6** | Team / Process   | Uneven PR review turnaround or last-minute merges before checkpoint deadlines bottleneck main branch integration.                                                          | Low    | Documentation / CI Lead | **Active:** Enforced 48-hour PR review turnaround in `CONTRIBUTING.md` and automated CI test gates to catch regressions early.                                     |
+| **R7** | External         | Cesium ion access token rate limits hit during concurrent multi-user testing or grading evaluations.                                                                       | Low    | Integration Lead        | **Active:** Configured fallback to default open imagery providers if token quota limits are reached.                                                               |
 
 ---
 
 ## External Prerequisites & Approvals
 
-* **OSU FLIP Server Access (`flip1.engr.oregonstate.edu`):** Requested by Infrastructure Lead via OSU Engineering Teach/FLIP portal in Fall Week 2; verified active for all team members prior to Checkpoint 1.
-* **Cesium ion Developer Access Token:** Requested and generated by Frontend Lead via Cesium ion dashboard in Fall Week 3; configured in local environment variables (not committed to Git).
-* **Institutional / Partner Approvals:** None required (open-source academic capstone project; no external NDAs or proprietary datasets used).
+- **OSU FLIP Server Access (`flip1.engr.oregonstate.edu`):** Requested by Infrastructure Lead via OSU Engineering Teach/FLIP portal in Fall Week 2; verified active for all team members prior to Checkpoint 1.
+- **Cesium ion Developer Access Token:** Requested and generated by Frontend Lead via Cesium ion dashboard in Fall Week 3; configured in local environment variables (not committed to Git).
+- **Institutional / Partner Approvals:** None required (open-source academic capstone project; no external NDAs or proprietary datasets used).
